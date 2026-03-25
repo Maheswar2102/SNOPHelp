@@ -1,0 +1,347 @@
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+
+from app.rag import (
+    RagAuthenticationError,
+    RagConfigurationError,
+    RagKnowledgeBaseEmptyError,
+    RagService,
+)
+
+
+app = FastAPI(title="PDF Help Agent API", version="1.0.0")
+
+
+CHAT_HTML = """<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>PDF Help Agent Chat</title>
+        <style>
+            :root {
+                --bg: #f4f6ef;
+                --card: #ffffff;
+                --ink: #1e2a20;
+                --muted: #526253;
+                --accent: #1f7a5b;
+                --accent-2: #2f5d9a;
+                --line: #dbe4d8;
+            }
+
+            * {
+                box-sizing: border-box;
+            }
+
+            body {
+                margin: 0;
+                font-family: "Segoe UI", "Trebuchet MS", sans-serif;
+                color: var(--ink);
+                background:
+                    radial-gradient(circle at 10% 10%, #eaf0df 0%, transparent 35%),
+                    radial-gradient(circle at 90% 90%, #e8eef8 0%, transparent 40%),
+                    var(--bg);
+            }
+
+            .shell {
+                max-width: 900px;
+                margin: 2rem auto;
+                padding: 0 1rem;
+            }
+
+            .card {
+                background: var(--card);
+                border: 1px solid var(--line);
+                border-radius: 18px;
+                overflow: hidden;
+                box-shadow: 0 12px 35px rgba(20, 30, 20, 0.08);
+            }
+
+            .header {
+                padding: 1rem 1.25rem;
+                border-bottom: 1px solid var(--line);
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+            }
+
+            .title {
+                margin: 0;
+                font-size: 1.1rem;
+            }
+
+            .sub {
+                margin: 0.25rem 0 0;
+                color: var(--muted);
+                font-size: 0.9rem;
+            }
+
+            .chat {
+                height: 56vh;
+                min-height: 380px;
+                overflow-y: auto;
+                padding: 1rem;
+                display: flex;
+                flex-direction: column;
+                gap: 0.9rem;
+            }
+
+            .bubble {
+                max-width: 85%;
+                border: 1px solid var(--line);
+                border-radius: 14px;
+                padding: 0.8rem 0.9rem;
+                line-height: 1.5;
+                white-space: pre-wrap;
+            }
+
+            .user {
+                align-self: flex-end;
+                background: #e9f8f2;
+                border-color: #bfdfd3;
+            }
+
+            .bot {
+                align-self: flex-start;
+                background: #f8fbf7;
+            }
+
+            .meta {
+                margin-top: 0.6rem;
+                padding-top: 0.6rem;
+                border-top: 1px dashed #cad6ca;
+                color: var(--muted);
+                font-size: 0.85rem;
+            }
+
+            .composer {
+                border-top: 1px solid var(--line);
+                padding: 0.8rem;
+                display: grid;
+                grid-template-columns: 1fr auto;
+                gap: 0.7rem;
+            }
+
+            textarea {
+                width: 100%;
+                resize: vertical;
+                min-height: 56px;
+                max-height: 200px;
+                border: 1px solid #c8d4c7;
+                border-radius: 12px;
+                padding: 0.7rem 0.8rem;
+                font: inherit;
+                color: var(--ink);
+                outline: none;
+            }
+
+            textarea:focus {
+                border-color: var(--accent);
+                box-shadow: 0 0 0 3px rgba(31, 122, 91, 0.12);
+            }
+
+            button {
+                border: 0;
+                border-radius: 12px;
+                padding: 0 1rem;
+                min-width: 110px;
+                font-weight: 600;
+                color: #fff;
+                background: linear-gradient(140deg, var(--accent), var(--accent-2));
+                cursor: pointer;
+            }
+
+            button:disabled {
+                opacity: 0.7;
+                cursor: wait;
+            }
+
+            .status {
+                margin: 0.6rem 0 0;
+                font-size: 0.85rem;
+                color: var(--muted);
+            }
+
+            @media (max-width: 700px) {
+                .chat {
+                    height: 60vh;
+                }
+                .bubble {
+                    max-width: 95%;
+                }
+                .composer {
+                    grid-template-columns: 1fr;
+                }
+                button {
+                    min-height: 46px;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <main class="shell">
+            <section class="card">
+                <header class="header">
+                    <div>
+                        <h1 class="title">PDF Help Agent</h1>
+                        <p class="sub">Ask questions grounded in your ingested document.</p>
+                    </div>
+                </header>
+                <div id="chat" class="chat"></div>
+                <form id="composer" class="composer">
+                    <textarea id="question" placeholder="Ask anything from the help document..." required></textarea>
+                    <button id="send" type="submit">Ask</button>
+                </form>
+            </section>
+            <p id="status" class="status">Ready</p>
+        </main>
+
+        <script>
+            const chat = document.getElementById("chat");
+            const form = document.getElementById("composer");
+            const input = document.getElementById("question");
+            const sendBtn = document.getElementById("send");
+            const status = document.getElementById("status");
+
+            function addBubble(role, text, citations = []) {
+                const bubble = document.createElement("div");
+                bubble.className = `bubble ${role}`;
+                bubble.textContent = text;
+
+                if (role === "bot" && citations.length > 0) {
+                    const meta = document.createElement("div");
+                    meta.className = "meta";
+                    meta.textContent = "Sources: " + citations
+                        .map((c) => (c.page ? `${c.source} (page ${c.page})` : c.source))
+                        .join(", ");
+                    bubble.appendChild(meta);
+                }
+
+                chat.appendChild(bubble);
+                chat.scrollTop = chat.scrollHeight;
+            }
+
+            async function askQuestion(question) {
+                const response = await fetch("/ask", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ question })
+                });
+
+                if (!response.ok) {
+                    let message = "Request failed";
+                    try {
+                        const err = await response.json();
+                        if (typeof err.detail === "string") {
+                            message = err.detail;
+                        } else if (err.detail && typeof err.detail.message === "string") {
+                            message = err.detail.message;
+                        }
+                    } catch {
+                        message = "Request failed";
+                    }
+                    throw new Error(message);
+                }
+
+                return response.json();
+            }
+
+            form.addEventListener("submit", async (event) => {
+                event.preventDefault();
+                const question = input.value.trim();
+                if (!question) {
+                    return;
+                }
+
+                addBubble("user", question);
+                input.value = "";
+                input.focus();
+                sendBtn.disabled = true;
+                status.textContent = "Thinking...";
+
+                try {
+                    const data = await askQuestion(question);
+                    addBubble("bot", data.answer || "Not found in document.", data.citations || []);
+                    status.textContent = "Ready";
+                } catch (error) {
+                    addBubble("bot", "Error: " + error.message);
+                    status.textContent = "Request failed";
+                } finally {
+                    sendBtn.disabled = false;
+                }
+            });
+
+            addBubble("bot", "Hello. Ask a question from your ingested PDF help document.");
+        </script>
+    </body>
+</html>
+"""
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=2, max_length=2000)
+
+
+class CitationModel(BaseModel):
+    source: str
+    page: int | None = None
+
+
+class AskResponse(BaseModel):
+    answer: str
+    citations: list[CitationModel]
+
+
+@app.get("/")
+def root() -> dict:
+    return {
+        "message": "PDF Help Agent API is running",
+        "chat": "/chat",
+        "docs": "/docs",
+        "health": "/health",
+        "ask": "/ask",
+    }
+
+
+@app.get("/chat", response_class=HTMLResponse)
+def chat() -> str:
+    return CHAT_HTML
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok"}
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask(payload: AskRequest) -> AskResponse:
+    try:
+        service = RagService()
+        result = service.ask(payload.question)
+        return AskResponse(
+            answer=result.answer,
+            citations=[CitationModel(source=c.source, page=c.page) for c in result.citations],
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "configuration_error", "message": str(exc)},
+        ) from exc
+    except RagConfigurationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "configuration_error", "message": str(exc)},
+        ) from exc
+    except RagKnowledgeBaseEmptyError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "knowledge_base_empty", "message": str(exc)},
+        ) from exc
+    except RagAuthenticationError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "authentication_error", "message": str(exc)},
+        ) from exc
+    except Exception as exc:  # pragma: no cover
+        raise HTTPException(status_code=500, detail=str(exc)) from exc

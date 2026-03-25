@@ -1,0 +1,98 @@
+import argparse
+import json
+from pathlib import Path
+
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_chroma import Chroma
+from langchain_openai import OpenAIEmbeddings
+
+from app.config import chroma_path, extractive_store_path, settings
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Ingest a PDF into a local Chroma vector store")
+    parser.add_argument("--pdf", required=True, help="Path to the source PDF")
+    parser.add_argument("--chunk-size", type=int, default=1000, help="Chunk size in characters")
+    parser.add_argument("--chunk-overlap", type=int, default=200, help="Chunk overlap in characters")
+    parser.add_argument("--collection", default="help-docs", help="Chroma collection name")
+    parser.add_argument(
+        "--mode",
+        choices=["llm", "extractive"],
+        default=settings.normalized_rag_mode(),
+        help="Ingestion mode: llm uses vector embeddings, extractive stores local chunks",
+    )
+    return parser.parse_args()
+
+
+def load_pdf(pdf_path: Path):
+    loader = PyPDFLoader(str(pdf_path))
+    return loader.load()
+
+
+def enrich_metadata(documents, source_name: str):
+    for doc in documents:
+        doc.metadata["source"] = source_name
+        page = doc.metadata.get("page")
+        if page is not None:
+            doc.metadata["page"] = int(page) + 1
+    return documents
+
+
+def main() -> None:
+    args = parse_args()
+    pdf_path = Path(args.pdf).resolve()
+
+    if not pdf_path.exists():
+        raise FileNotFoundError(f"PDF not found: {pdf_path}")
+
+    raw_docs = load_pdf(pdf_path)
+    raw_docs = enrich_metadata(raw_docs, pdf_path.name)
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=args.chunk_size,
+        chunk_overlap=args.chunk_overlap,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+    docs = splitter.split_documents(raw_docs)
+
+    if args.mode == "extractive":
+        store_path = extractive_store_path()
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+
+        payload = {
+            "source": pdf_path.name,
+            "chunks": [
+                {
+                    "text": doc.page_content,
+                    "source": str(doc.metadata.get("source", pdf_path.name)),
+                    "page": doc.metadata.get("page"),
+                }
+                for doc in docs
+            ],
+        }
+        store_path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
+        print(f"Ingested {len(docs)} chunks from {pdf_path.name} into {store_path}")
+        return
+
+    persist_dir = chroma_path()
+    persist_dir.mkdir(parents=True, exist_ok=True)
+
+    embeddings = OpenAIEmbeddings(
+        openai_api_key=settings.resolved_embedding_api_key(),
+        model=settings.embedding_model,
+        openai_api_base=settings.embedding_base_url,
+    )
+
+    Chroma.from_documents(
+        documents=docs,
+        embedding=embeddings,
+        persist_directory=str(persist_dir),
+        collection_name=args.collection,
+    )
+
+    print(f"Ingested {len(docs)} chunks from {pdf_path.name} into {persist_dir}")
+
+
+if __name__ == "__main__":
+    main()
