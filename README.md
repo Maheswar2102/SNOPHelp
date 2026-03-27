@@ -83,9 +83,9 @@ Mode notes:
 PowerShell:
 
 ```powershell
-cd C:\Users\maheswar.reddy\SNOPHelp
+cd <project-root>
 $env:PYTHONPATH="./src"
-c:/Users/maheswar.reddy/SNOPHelp/.venv/Scripts/python.exe -m app.ingest --pdf "C:\path\to\your.pdf" --mode llm
+.venv/Scripts/python.exe -m app.ingest --pdf "<path-to-your.pdf>" --mode llm
 ```
 
 Optional ingest flags:
@@ -98,17 +98,17 @@ Optional ingest flags:
 ## Ask from CLI
 
 ```powershell
-cd C:\Users\maheswar.reddy\SNOPHelp
+cd <project-root>
 $env:PYTHONPATH="./src"
-c:/Users/maheswar.reddy/SNOPHelp/.venv/Scripts/python.exe -m app.cli "How do I enable report timeseries?"
+.venv/Scripts/python.exe -m app.cli "How do I enable report timeseries?"
 ```
 
 ## Run API server
 
 ```powershell
-cd C:\Users\maheswar.reddy\SNOPHelp
+cd <project-root>
 $env:PYTHONPATH="./src"
-c:/Users/maheswar.reddy/SNOPHelp/.venv/Scripts/python.exe -m uvicorn app.api:app --host 127.0.0.1 --port 8001
+.venv/Scripts/python.exe -m uvicorn app.api:app --host 127.0.0.1 --port 8001
 ```
 
 ## Endpoints
