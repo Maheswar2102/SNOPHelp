@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     cache_enabled: bool = True
     cache_size: int = 256
     cache_ttl_seconds: int = 600
+    conversation_history_turns: int = 6
 
     model_config = SettingsConfigDict(
         env_file=".env",

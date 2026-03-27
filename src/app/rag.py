@@ -62,7 +62,7 @@ def _build_prompt() -> ChatPromptTemplate:
             ("system", SYSTEM_PROMPT),
             (
                 "human",
-                "Question: {question}\n\nContext:\n{context}\n\nProvide the final answer.",
+                "Conversation history:\n{history}\n\nQuestion: {question}\n\nContext:\n{context}\n\nProvide the final answer.",
             ),
         ]
     )
@@ -109,6 +109,16 @@ def _collect_citations_from_chunks(chunks: list[dict]) -> List[Citation]:
         seen.add(key)
         citations.append(Citation(source=source, page=page))
     return citations
+
+
+def _format_history(history: list[tuple[str, str]]) -> str:
+    if not history:
+        return "(no prior turns)"
+
+    blocks = []
+    for idx, (question, answer) in enumerate(history, start=1):
+        blocks.append(f"Turn {idx} - User: {question}\nTurn {idx} - Assistant: {answer}")
+    return "\n\n".join(blocks)
 
 
 class RagService:
@@ -285,13 +295,54 @@ class RagService:
             return self._conversational_response_fallback(question)
         return text
 
-    def ask(self, question: str) -> AnswerResult:
-        # Step 0: Normalize question so cache hits are stable across whitespace/casing changes.
-        normalized_question = self._normalize_question(question)
+    @staticmethod
+    def _looks_like_followup(question: str) -> bool:
+        normalized = RagService._normalize_question(question)
+        if len(normalized.split()) <= 6:
+            return True
+
+        followup_markers = (
+            "what about",
+            "and what",
+            "and how",
+            "this",
+            "that",
+            "it",
+            "those",
+            "these",
+            "same",
+            "also",
+        )
+        return any(marker in normalized for marker in followup_markers)
+
+    def _resolve_followup_question(self, question: str, history: list[tuple[str, str]]) -> str:
+        if not history:
+            return question
+
+        if not self._looks_like_followup(question):
+            return question
+
+        last_question, _ = history[-1]
+        return f"Previous question: {last_question}\nFollow-up question: {question}"
+
+    def _cache_key(self, question: str, history: list[tuple[str, str]]) -> str:
+        base = self._normalize_question(question)
+        if not history:
+            return base
+
+        # Include a compact history fingerprint so follow-up answers don't collide with single-turn cache.
+        last_question = self._normalize_question(history[-1][0])
+        return f"{base}||h:{last_question}"
+
+    def ask(self, question: str, history: list[tuple[str, str]] | None = None) -> AnswerResult:
+        history = history or []
+
+        # Step 0: Build a cache key that includes recent context for follow-up turns.
+        cache_key = self._cache_key(question, history)
 
         # Step 1: Return from cache when available.
         if settings.cache_enabled:
-            cached = self._cache_get(normalized_question)
+            cached = self._cache_get(cache_key)
             if cached is not None:
                 return cached
 
@@ -310,7 +361,7 @@ class RagService:
                 citations=[],
             )
             if settings.cache_enabled:
-                self._cache_set(normalized_question, result)
+                self._cache_set(cache_key, result)
             return result
 
         # Step 3: For document questions, verify the knowledge base exists.
@@ -336,24 +387,30 @@ class RagService:
                 citations=_collect_citations_from_chunks(top_chunks),
             )
             if settings.cache_enabled:
-                self._cache_set(normalized_question, result)
+                self._cache_set(cache_key, result)
             return result
+
+        resolved_question = self._resolve_followup_question(question, history)
 
         try:
             # Step 4B: LLM mode first retrieves semantically similar chunks from vector DB.
-            dense_docs = self._retriever.invoke(question)
+            dense_docs = self._retriever.invoke(resolved_question)
         except Exception as exc:
             self._raise_friendly_error(exc)
 
         # Step 5: Re-rank retrieved chunks lexically to improve precision for exact terms.
-        docs = self._hybrid_rerank(question, dense_docs)
+        docs = self._hybrid_rerank(resolved_question, dense_docs)
 
         if not docs:
             return AnswerResult(answer="Not found in document.", citations=[])
 
         # Step 6: Build grounded prompt using retrieved context and call chat model.
         context = _format_context(docs)
-        messages = self._prompt.format_messages(question=question, context=context)
+        messages = self._prompt.format_messages(
+            question=question,
+            history=_format_history(history),
+            context=context,
+        )
         try:
             response = self._llm.invoke(messages)
         except Exception as exc:
@@ -367,7 +424,7 @@ class RagService:
         # Step 7: Return final answer with deduplicated citations and cache it.
         result = AnswerResult(answer=answer, citations=_collect_citations(docs))
         if settings.cache_enabled:
-            self._cache_set(normalized_question, result)
+            self._cache_set(cache_key, result)
         return result
 
     @staticmethod

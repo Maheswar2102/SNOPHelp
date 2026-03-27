@@ -1,7 +1,11 @@
+from collections import deque
+from threading import Lock
+
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from app.config import settings
 from app.rag import (
     RagAuthenticationError,
     RagConfigurationError,
@@ -12,6 +16,11 @@ from app.rag import (
 
 # FastAPI entrypoint used by both browser UI and JSON API clients.
 app = FastAPI(title="PDF Help Agent API", version="1.0.0")
+
+
+# In-memory per-session conversation history used for follow-up question resolution.
+_session_histories: dict[str, deque[tuple[str, str]]] = {}
+_session_lock = Lock()
 
 
 CHAT_HTML = """<!doctype html>
@@ -232,6 +241,16 @@ CHAT_HTML = """<!doctype html>
             const input = document.getElementById("question");
             const sendBtn = document.getElementById("send");
             const status = document.getElementById("status");
+            const sessionStorageKey = "pdf-help-agent-session-id";
+
+            // Reuse one stable session id so follow-up questions can use previous turns.
+            let sessionId = localStorage.getItem(sessionStorageKey);
+            if (!sessionId) {
+                sessionId = (window.crypto && crypto.randomUUID)
+                    ? crypto.randomUUID()
+                    : `sid-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+                localStorage.setItem(sessionStorageKey, sessionId);
+            }
 
             // Submit on Enter (Shift+Enter inserts a newline)
             input.addEventListener("keydown", (e) => {
@@ -273,7 +292,7 @@ CHAT_HTML = """<!doctype html>
                 const response = await fetch("/ask", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ question })
+                    body: JSON.stringify({ question, session_id: sessionId })
                 });
 
                 if (!response.ok) {
@@ -333,6 +352,8 @@ CHAT_HTML = """<!doctype html>
 class AskRequest(BaseModel):
     # User question payload accepted by POST /ask.
     question: str = Field(min_length=2, max_length=2000)
+    # Optional chat session id used to track recent turns for follow-up questions.
+    session_id: str | None = Field(default=None, min_length=3, max_length=200)
 
 
 class CitationModel(BaseModel):
@@ -345,6 +366,29 @@ class AskResponse(BaseModel):
     # Standard response envelope for chat/API consumers.
     answer: str
     citations: list[CitationModel]
+
+
+def _get_session_history(session_id: str | None) -> list[tuple[str, str]]:
+    if not session_id:
+        return []
+
+    with _session_lock:
+        turns = _session_histories.get(session_id)
+        if not turns:
+            return []
+        return list(turns)
+
+
+def _append_session_turn(session_id: str | None, question: str, answer: str) -> None:
+    if not session_id:
+        return
+
+    with _session_lock:
+        turns = _session_histories.get(session_id)
+        if turns is None:
+            turns = deque(maxlen=max(1, settings.conversation_history_turns))
+            _session_histories[session_id] = turns
+        turns.append((question, answer))
 
 
 @app.get("/")
@@ -376,7 +420,9 @@ def ask(payload: AskRequest) -> AskResponse:
     try:
         # Build service per request so configuration changes are picked up safely.
         service = RagService()
-        result = service.ask(payload.question)
+        history = _get_session_history(payload.session_id)
+        result = service.ask(payload.question, history=history)
+        _append_session_turn(payload.session_id, payload.question, result.answer)
         return AskResponse(
             answer=result.answer,
             citations=[CitationModel(source=c.source, page=c.page) for c in result.citations],
