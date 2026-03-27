@@ -1,93 +1,124 @@
 # PDF Help Agent
 
-A retrieval-augmented question-answering agent over your PDF help document.
+RAG assistant for PDF help documents using FastAPI + LangChain + Chroma.
 
-## What this project does
+## What it does
 
-- Ingests one or more PDFs into a local Chroma vector store
-- Retrieves relevant chunks for each question
-- Generates answers grounded in retrieved context
-- Returns source citations (document + page)
+- Ingests PDF pages into chunked knowledge units
+- Supports two answer modes:
+  - `llm`: semantic retrieval + grounded LLM response
+  - `extractive`: keyless lexical snippet extraction
+- Returns source citations (source + page) for document-grounded answers
+- Supports casual interactions (greetings/help/courtesy) in chat
 
-## Modes
+## Architecture
 
-- `extractive` (no API key): returns the most relevant document snippets directly
-- `llm` (API key required): generates grounded answers from retrieved context
+- Web/API framework: FastAPI
+- RAG framework: LangChain packages
+  - `langchain_openai`
+  - `langchain_chroma`
+  - `langchain_text_splitters`
+  - `langchain_community`
+- Vector database: Chroma (local persistent store)
 
-## 1) Setup
+## Setup
 
-1. Create and activate a virtual environment
+1. Create and activate a virtual environment.
 2. Install dependencies:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-3. Copy `.env.example` to `.env` and set your provider settings:
+3. Copy environment template and configure values:
 
 ```bash
 copy .env.example .env
 ```
 
-OpenRouter example values in `.env`:
+## Environment configuration
+
+Required/primary:
 
 ```env
-LLM_API_KEY=your_openrouter_key
+RAG_MODE=llm
+
+LLM_API_KEY=your_openrouter_or_openai_key
 LLM_BASE_URL=https://openrouter.ai/api/v1
-CHAT_MODEL=openai/gpt-4o-mini
-EMBEDDING_API_KEY=your_openrouter_key
+CHAT_MODEL=nvidia/nemotron-3-super-120b-a12b:free
+
+EMBEDDING_API_KEY=your_openrouter_or_openai_key
 EMBEDDING_BASE_URL=https://openrouter.ai/api/v1
 EMBEDDING_MODEL=text-embedding-3-large
 ```
 
-If you want embeddings from a different provider, set `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, and `EMBEDDING_MODEL` for that provider.
-
-Keyless local mode:
+Optional/provider metadata:
 
 ```env
-RAG_MODE=extractive
+OPENROUTER_SITE_URL=
+OPENROUTER_APP_NAME=PDF Help Agent
+OPENAI_API_KEY=
 ```
 
-When your key is ready, switch back:
+Storage + retrieval tuning:
 
 ```env
-RAG_MODE=llm
+CHROMA_DIR=./data/chroma
+EXTRACTIVE_STORE_PATH=./data/extractive_chunks.json
+TOP_K=6
+RETRIEVAL_K=18
+
+CACHE_ENABLED=true
+CACHE_SIZE=256
+CACHE_TTL_SECONDS=600
 ```
 
-## 2) Ingest PDF
+Mode notes:
 
-```bash
-set PYTHONPATH=src
-python -m app.ingest --pdf "data/your-help-doc.pdf"
+- `RAG_MODE=llm`: full RAG with embeddings + LLM
+- `RAG_MODE=extractive`: keyless lexical fallback using local JSON chunks
+
+## Ingest PDF
+
+PowerShell:
+
+```powershell
+cd C:\Users\maheswar.reddy\SNOPHelp
+$env:PYTHONPATH="./src"
+c:/Users/maheswar.reddy/SNOPHelp/.venv/Scripts/python.exe -m app.ingest --pdf "C:\path\to\your.pdf" --mode llm
 ```
 
-Optional tuning:
+Optional ingest flags:
 
 - `--chunk-size` (default: 1000)
 - `--chunk-overlap` (default: 200)
 - `--collection` (default: help-docs)
-- `--mode` (default from `RAG_MODE`, values: `extractive` or `llm`)
+- `--mode` (`llm` or `extractive`)
 
-## 3) Ask Questions (CLI)
+## Ask from CLI
 
-```bash
-set PYTHONPATH=src
-python -m app.cli "How do I create a supply plan?"
+```powershell
+cd C:\Users\maheswar.reddy\SNOPHelp
+$env:PYTHONPATH="./src"
+c:/Users/maheswar.reddy/SNOPHelp/.venv/Scripts/python.exe -m app.cli "How do I enable report timeseries?"
 ```
 
-## 4) Run API
+## Run API server
 
-```bash
-set PYTHONPATH=src
-uvicorn app.api:app --reload --port 8000
+```powershell
+cd C:\Users\maheswar.reddy\SNOPHelp
+$env:PYTHONPATH="./src"
+c:/Users/maheswar.reddy/SNOPHelp/.venv/Scripts/python.exe -m uvicorn app.api:app --host 127.0.0.1 --port 8001
 ```
 
-Then call:
+## Endpoints
 
-- `GET /health`
-- `POST /ask`
+- `GET /chat` - browser chat UI
+- `POST /ask` - JSON question-answer endpoint
+- `GET /health` - liveness check
+- `GET /` - basic API info
 
-Example request body:
+Example `/ask` body:
 
 ```json
 {
@@ -95,8 +126,19 @@ Example request body:
 }
 ```
 
+## Current answer behavior
+
+- Document questions:
+  - Retrieve candidate chunks from Chroma
+  - Lexically re-rank candidates
+  - Generate grounded LLM answer
+  - Return citations
+- Casual prompts (for example: "hi", "how are you", "what can you do"):
+  - In `llm` mode: handled by direct LLM conversational prompt (no citations)
+  - In `extractive` mode: handled by local fallback conversational response
+
 ## Notes
 
-- If answer is not in the document, the assistant responds: `Not found in document.`
-- Keep your PDF text-based (OCR scanned PDFs may need preprocessing)
-- You can ingest multiple PDFs into the same collection
+- If relevant document evidence is not found, response may be `Not found in document.`
+- For best retrieval quality, use text-based PDFs (OCR scanned PDFs may require preprocessing)
+- Keep `.env` private and do not commit real keys

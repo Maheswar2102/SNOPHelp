@@ -11,6 +11,7 @@ from app.config import chroma_path, extractive_store_path, settings
 
 
 def parse_args() -> argparse.Namespace:
+    # CLI options control source PDF, chunking behavior, and target ingest mode.
     parser = argparse.ArgumentParser(description="Ingest a PDF into a local Chroma vector store")
     parser.add_argument("--pdf", required=True, help="Path to the source PDF")
     parser.add_argument("--chunk-size", type=int, default=1000, help="Chunk size in characters")
@@ -26,11 +27,13 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_pdf(pdf_path: Path):
+    # Read PDF pages into LangChain document objects.
     loader = PyPDFLoader(str(pdf_path))
     return loader.load()
 
 
 def enrich_metadata(documents, source_name: str):
+    # Normalize metadata fields so downstream answers can include stable citations.
     for doc in documents:
         doc.metadata["source"] = source_name
         page = doc.metadata.get("page")
@@ -40,15 +43,18 @@ def enrich_metadata(documents, source_name: str):
 
 
 def main() -> None:
+    # Step 1: Parse CLI args and validate file path.
     args = parse_args()
     pdf_path = Path(args.pdf).resolve()
 
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF not found: {pdf_path}")
 
+    # Step 2: Load and annotate source documents.
     raw_docs = load_pdf(pdf_path)
     raw_docs = enrich_metadata(raw_docs, pdf_path.name)
 
+    # Step 3: Split long text into retrieval-friendly chunks.
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=args.chunk_size,
         chunk_overlap=args.chunk_overlap,
@@ -57,6 +63,7 @@ def main() -> None:
     docs = splitter.split_documents(raw_docs)
 
     if args.mode == "extractive":
+        # Step 4A: Store plain chunks locally for keyless extractive mode.
         store_path = extractive_store_path()
         store_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -75,6 +82,7 @@ def main() -> None:
         print(f"Ingested {len(docs)} chunks from {pdf_path.name} into {store_path}")
         return
 
+    # Step 4B: LLM mode stores embeddings in Chroma for semantic retrieval.
     persist_dir = chroma_path()
     persist_dir.mkdir(parents=True, exist_ok=True)
 

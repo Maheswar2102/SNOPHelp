@@ -10,6 +10,7 @@ from app.rag import (
 )
 
 
+# FastAPI entrypoint used by both browser UI and JSON API clients.
 app = FastAPI(title="PDF Help Agent API", version="1.0.0")
 
 
@@ -163,6 +164,34 @@ CHAT_HTML = """<!doctype html>
                 color: var(--muted);
             }
 
+            .thinking {
+                align-self: flex-start;
+                background: #f8fbf7;
+                border: 1px solid var(--line);
+                border-radius: 14px;
+                padding: 0.85rem 1.1rem;
+                display: flex;
+                align-items: center;
+                gap: 5px;
+            }
+
+            .thinking span {
+                width: 8px;
+                height: 8px;
+                border-radius: 50%;
+                background: var(--accent);
+                display: inline-block;
+                animation: bounce 1.2s infinite ease-in-out;
+            }
+
+            .thinking span:nth-child(2) { animation-delay: 0.2s; }
+            .thinking span:nth-child(3) { animation-delay: 0.4s; }
+
+            @keyframes bounce {
+                0%, 80%, 100% { transform: scale(0.6); opacity: 0.4; }
+                40%            { transform: scale(1.0); opacity: 1;   }
+            }
+
             @media (max-width: 700px) {
                 .chat {
                     height: 60vh;
@@ -184,7 +213,7 @@ CHAT_HTML = """<!doctype html>
             <section class="card">
                 <header class="header">
                     <div>
-                        <h1 class="title">PDF Help Agent</h1>
+                        <h1 class="title">SNOP Cloud Studio Help Agent</h1>
                         <p class="sub">Ask questions grounded in your ingested document.</p>
                     </div>
                 </header>
@@ -204,6 +233,14 @@ CHAT_HTML = """<!doctype html>
             const sendBtn = document.getElementById("send");
             const status = document.getElementById("status");
 
+            // Submit on Enter (Shift+Enter inserts a newline)
+            input.addEventListener("keydown", (e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    if (!sendBtn.disabled) form.requestSubmit();
+                }
+            });
+
             function addBubble(role, text, citations = []) {
                 const bubble = document.createElement("div");
                 bubble.className = `bubble ${role}`;
@@ -220,6 +257,16 @@ CHAT_HTML = """<!doctype html>
 
                 chat.appendChild(bubble);
                 chat.scrollTop = chat.scrollHeight;
+                return bubble;
+            }
+
+            function addThinking() {
+                const bubble = document.createElement("div");
+                bubble.className = "thinking";
+                bubble.innerHTML = "<span></span><span></span><span></span>";
+                chat.appendChild(bubble);
+                chat.scrollTop = chat.scrollHeight;
+                return bubble;
             }
 
             async function askQuestion(question) {
@@ -260,11 +307,15 @@ CHAT_HTML = """<!doctype html>
                 sendBtn.disabled = true;
                 status.textContent = "Thinking...";
 
+                const thinkingBubble = addThinking();
+
                 try {
                     const data = await askQuestion(question);
+                    thinkingBubble.remove();
                     addBubble("bot", data.answer || "Not found in document.", data.citations || []);
                     status.textContent = "Ready";
                 } catch (error) {
+                    thinkingBubble.remove();
                     addBubble("bot", "Error: " + error.message);
                     status.textContent = "Request failed";
                 } finally {
@@ -280,21 +331,25 @@ CHAT_HTML = """<!doctype html>
 
 
 class AskRequest(BaseModel):
+    # User question payload accepted by POST /ask.
     question: str = Field(min_length=2, max_length=2000)
 
 
 class CitationModel(BaseModel):
+    # Citation metadata returned with grounded answers.
     source: str
     page: int | None = None
 
 
 class AskResponse(BaseModel):
+    # Standard response envelope for chat/API consumers.
     answer: str
     citations: list[CitationModel]
 
 
 @app.get("/")
 def root() -> dict:
+    # Lightweight service discovery endpoint.
     return {
         "message": "PDF Help Agent API is running",
         "chat": "/chat",
@@ -306,17 +361,20 @@ def root() -> dict:
 
 @app.get("/chat", response_class=HTMLResponse)
 def chat() -> str:
+    # Returns the in-browser chat UI page.
     return CHAT_HTML
 
 
 @app.get("/health")
 def health() -> dict:
+    # Health probe used for readiness checks.
     return {"status": "ok"}
 
 
 @app.post("/ask", response_model=AskResponse)
 def ask(payload: AskRequest) -> AskResponse:
     try:
+        # Build service per request so configuration changes are picked up safely.
         service = RagService()
         result = service.ask(payload.question)
         return AskResponse(
@@ -324,6 +382,7 @@ def ask(payload: AskRequest) -> AskResponse:
             citations=[CitationModel(source=c.source, page=c.page) for c in result.citations],
         )
     except ValueError as exc:
+        # Settings/validation errors surfaced as user-fixable 400 responses.
         raise HTTPException(
             status_code=400,
             detail={"code": "configuration_error", "message": str(exc)},
@@ -334,11 +393,13 @@ def ask(payload: AskRequest) -> AskResponse:
             detail={"code": "configuration_error", "message": str(exc)},
         ) from exc
     except RagKnowledgeBaseEmptyError as exc:
+        # Indicates ingest has not run or data store is empty.
         raise HTTPException(
             status_code=400,
             detail={"code": "knowledge_base_empty", "message": str(exc)},
         ) from exc
     except RagAuthenticationError as exc:
+        # Provider authentication failures are mapped to HTTP 401.
         raise HTTPException(
             status_code=401,
             detail={"code": "authentication_error", "message": str(exc)},

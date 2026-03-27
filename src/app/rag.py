@@ -19,6 +19,11 @@ If the answer is not available in context, say exactly: Not found in document.
 Keep responses concise and accurate.
 """
 
+CONVERSATIONAL_SYSTEM_PROMPT = """You are a friendly assistant in a PDF help chat app.
+For casual prompts (greetings, capability questions, courtesy), reply naturally and briefly.
+Do not claim to use sources/citations for these replies.
+"""
+
 
 class RagConfigurationError(Exception):
     pass
@@ -51,6 +56,7 @@ class _CacheEntry:
 
 
 def _build_prompt() -> ChatPromptTemplate:
+    # Build the grounded prompt template used for document-question answering.
     return ChatPromptTemplate.from_messages(
         [
             ("system", SYSTEM_PROMPT),
@@ -63,6 +69,8 @@ def _build_prompt() -> ChatPromptTemplate:
 
 
 def _format_context(docs) -> str:
+    # Convert retrieved documents into a single context string for the LLM.
+    # Each block preserves source/page metadata so answers can be cited.
     blocks = []
     for idx, doc in enumerate(docs, start=1):
         source = doc.metadata.get("source", "unknown")
@@ -74,6 +82,7 @@ def _format_context(docs) -> str:
 
 
 def _collect_citations(docs) -> List[Citation]:
+    # Extract unique (source, page) pairs from retrieved LangChain documents.
     seen = set()
     citations: List[Citation] = []
     for doc in docs:
@@ -88,6 +97,7 @@ def _collect_citations(docs) -> List[Citation]:
 
 
 def _collect_citations_from_chunks(chunks: list[dict]) -> List[Citation]:
+    # Extract unique (source, page) pairs from extractive-mode JSON chunks.
     seen = set()
     citations: List[Citation] = []
     for chunk in chunks:
@@ -106,13 +116,16 @@ class RagService:
     _cache_lock = Lock()
 
     def __init__(self, collection_name: str = "help-docs"):
+        # Step 1: Decide which runtime mode we are in (llm or extractive).
         self._mode = settings.normalized_rag_mode()
         self._extractive_chunks: list[dict] = []
 
         if self._mode == "extractive":
+            # In extractive mode we do not initialize embeddings/LLM.
             self._load_extractive_chunks()
             return
 
+        # Step 2: Build LLM-mode dependencies (embeddings, vectorstore, retriever, chat model).
         default_headers = settings.openrouter_headers() or None
 
         self._embeddings = OpenAIEmbeddings(
@@ -140,6 +153,7 @@ class RagService:
         self._prompt = _build_prompt()
 
     def _load_extractive_chunks(self) -> None:
+        # Load precomputed chunks from JSON store used by keyless extractive mode.
         store_path = extractive_store_path()
         if not store_path.exists():
             self._extractive_chunks = []
@@ -154,6 +168,7 @@ class RagService:
 
     @staticmethod
     def _score_overlap(question_tokens: set[str], text: str) -> float:
+        # Lexical score used for extractive ranking and hybrid reranking.
         if not question_tokens:
             return 0.0
 
@@ -183,6 +198,7 @@ class RagService:
         return "\n\n".join(snippets)
 
     def _ensure_knowledge_base_ready(self) -> None:
+        # Guard clause to ensure data exists before answering document questions.
         if self._mode == "extractive":
             if not self._extractive_chunks:
                 raise RagKnowledgeBaseEmptyError(
@@ -199,6 +215,7 @@ class RagService:
 
     @staticmethod
     def _raise_friendly_error(exc: Exception) -> None:
+        # Normalize provider/library exceptions into user-friendly API errors.
         message = str(exc)
         lowered = message.lower()
 
@@ -212,16 +229,95 @@ class RagService:
 
         raise exc
 
+    @staticmethod
+    def _is_conversational_query(question: str) -> bool:
+        # Detect small-talk/capability prompts that should bypass document retrieval.
+        normalized = RagService._normalize_question(question)
+        conversational_patterns = (
+            r"^(hi|hello|hey|hola)\b",
+            r"^how are you\b",
+            r"^who are you\b",
+            r"^what can you do\b",
+            r"^help\b",
+            r"^thanks?\b",
+            r"^thank you\b",
+            r"^good (morning|afternoon|evening)\b",
+        )
+        return any(re.search(pattern, normalized) for pattern in conversational_patterns)
+
+    @staticmethod
+    def _conversational_response_fallback(question: str) -> str:
+        normalized = RagService._normalize_question(question)
+
+        if "how are you" in normalized:
+            return (
+                "I am doing well. I can help you find answers from your ingested PDF "
+                "and provide source citations with page numbers."
+            )
+
+        if "what can you do" in normalized or normalized == "help":
+            return (
+                "I can answer questions grounded in your ingested PDF, summarize relevant sections, "
+                "and include citations (source and page). Try asking about a feature, workflow, or setting."
+            )
+
+        if "who are you" in normalized:
+            return "I am your PDF help assistant. I answer using the ingested document and cite sources."
+
+        if "thank" in normalized:
+            return "You are welcome. Ask any question from your PDF and I will help."
+
+        return (
+            "Hello. I can help with questions from your ingested PDF and provide citations. "
+            "Ask me what you want to find in the document."
+        )
+
+    def _conversational_response_with_llm(self, question: str) -> str:
+        # In llm mode we answer casual prompts directly via the chat model, without RAG chunks.
+        response = self._llm.invoke(
+            [
+                ("system", CONVERSATIONAL_SYSTEM_PROMPT),
+                ("human", question),
+            ]
+        )
+        text = str(response.content).strip()
+        if not text:
+            return self._conversational_response_fallback(question)
+        return text
+
     def ask(self, question: str) -> AnswerResult:
+        # Step 0: Normalize question so cache hits are stable across whitespace/casing changes.
         normalized_question = self._normalize_question(question)
+
+        # Step 1: Return from cache when available.
         if settings.cache_enabled:
             cached = self._cache_get(normalized_question)
             if cached is not None:
                 return cached
 
+        # Step 2: Handle casual prompts (greetings/help/thanks) outside the RAG pipeline.
+        if self._is_conversational_query(question):
+            if self._mode == "llm":
+                try:
+                    answer = self._conversational_response_with_llm(question)
+                except Exception as exc:
+                    self._raise_friendly_error(exc)
+            else:
+                answer = self._conversational_response_fallback(question)
+
+            result = AnswerResult(
+                answer=answer,
+                citations=[],
+            )
+            if settings.cache_enabled:
+                self._cache_set(normalized_question, result)
+            return result
+
+        # Step 3: For document questions, verify the knowledge base exists.
         self._ensure_knowledge_base_ready()
 
         if self._mode == "extractive":
+            # Step 4A: Extractive mode ranks local chunks by lexical overlap only.
             question_tokens = self._tokenize(question)
             ranked = sorted(
                 self._extractive_chunks,
@@ -244,15 +340,18 @@ class RagService:
             return result
 
         try:
+            # Step 4B: LLM mode first retrieves semantically similar chunks from vector DB.
             dense_docs = self._retriever.invoke(question)
         except Exception as exc:
             self._raise_friendly_error(exc)
 
+        # Step 5: Re-rank retrieved chunks lexically to improve precision for exact terms.
         docs = self._hybrid_rerank(question, dense_docs)
 
         if not docs:
             return AnswerResult(answer="Not found in document.", citations=[])
 
+        # Step 6: Build grounded prompt using retrieved context and call chat model.
         context = _format_context(docs)
         messages = self._prompt.format_messages(question=question, context=context)
         try:
@@ -265,6 +364,7 @@ class RagService:
         if not answer:
             answer = "Not found in document."
 
+        # Step 7: Return final answer with deduplicated citations and cache it.
         result = AnswerResult(answer=answer, citations=_collect_citations(docs))
         if settings.cache_enabled:
             self._cache_set(normalized_question, result)
@@ -275,6 +375,7 @@ class RagService:
         return re.sub(r"\s+", " ", question.strip().lower())
 
     def _hybrid_rerank(self, question: str, docs) -> list:
+        # Combine dense retrieval candidates with lexical scoring for better relevance.
         if not docs:
             return []
 
@@ -303,6 +404,7 @@ class RagService:
 
     @classmethod
     def _cache_get(cls, key: str) -> AnswerResult | None:
+        # LRU+TTL cache read: evict expired entries and refresh recent ones.
         with cls._cache_lock:
             entry = cls._answer_cache.get(key)
             if entry is None:
@@ -317,6 +419,7 @@ class RagService:
 
     @classmethod
     def _cache_set(cls, key: str, value: AnswerResult) -> None:
+        # LRU+TTL cache write with bounded size.
         with cls._cache_lock:
             ttl = max(1, settings.cache_ttl_seconds)
             cls._answer_cache[key] = _CacheEntry(

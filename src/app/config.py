@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    # Core mode switch: llm (semantic retrieval + chat model) or extractive (local keyword match).
     rag_mode: str = "llm"
 
     # Backward-compatible key used as fallback.
@@ -20,6 +21,7 @@ class Settings(BaseSettings):
     openrouter_app_name: str | None = None
 
     local_pdf_path: str = r"C:\Users\maheswar.reddy\Downloads\CSHelp.pdf"
+    # Storage and retrieval tuning settings.
     chroma_dir: str = "./data/chroma"
     extractive_store_path: str = "./data/extractive_chunks.json"
     top_k: int = 6
@@ -36,6 +38,7 @@ class Settings(BaseSettings):
 
     @staticmethod
     def _is_placeholder(value: str) -> bool:
+        # Defensive check to prevent accidental use of template keys in production calls.
         normalized = value.strip().lower()
         return (
             not normalized
@@ -45,6 +48,7 @@ class Settings(BaseSettings):
         )
 
     def resolved_llm_api_key(self) -> str:
+        # Resolve chat key with backward-compatible fallback and placeholder validation.
         key = self.llm_api_key or self.openai_api_key
         if not key:
             raise ValueError("Set LLM_API_KEY or OPENAI_API_KEY in .env")
@@ -53,6 +57,7 @@ class Settings(BaseSettings):
         return key
 
     def resolved_embedding_api_key(self) -> str:
+        # Resolve embedding key with cascading fallback chain.
         key = self.embedding_api_key or self.llm_api_key or self.openai_api_key
         if not key:
             raise ValueError(
@@ -63,6 +68,7 @@ class Settings(BaseSettings):
         return key
 
     def openrouter_headers(self) -> dict[str, str]:
+        # Optional attribution headers for OpenRouter provider requests.
         headers: dict[str, str] = {}
         if self.openrouter_site_url:
             headers["HTTP-Referer"] = self.openrouter_site_url
@@ -71,6 +77,7 @@ class Settings(BaseSettings):
         return headers
 
     def normalized_rag_mode(self) -> str:
+        # Ensure mode is one of the supported runtime options.
         mode = self.rag_mode.strip().lower()
         if mode not in {"llm", "extractive"}:
             raise ValueError("RAG_MODE must be either 'llm' or 'extractive'")
@@ -81,8 +88,10 @@ settings = Settings()
 
 
 def chroma_path() -> Path:
+    # Absolute path for persistent vector DB directory.
     return Path(settings.chroma_dir).resolve()
 
 
 def extractive_store_path() -> Path:
+    # Absolute path for extractive-mode JSON chunk store.
     return Path(settings.extractive_store_path).resolve()
