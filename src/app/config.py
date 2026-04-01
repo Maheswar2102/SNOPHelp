@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # Storage and retrieval tuning settings.
     chroma_dir: str = "./data/chroma"
     extractive_store_path: str = "./data/extractive_chunks.json"
+    page_image_dir: str = "./data/page_images"
     top_k: int = 6
     retrieval_k: int = 18
     cache_enabled: bool = True
@@ -96,3 +97,8 @@ def chroma_path() -> Path:
 def extractive_store_path() -> Path:
     # Absolute path for extractive-mode JSON chunk store.
     return Path(settings.extractive_store_path).resolve()
+
+
+def page_image_path() -> Path:
+    # Absolute path for generated PDF page images.
+    return Path(settings.page_image_dir).resolve()

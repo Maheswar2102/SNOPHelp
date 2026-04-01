@@ -1,13 +1,19 @@
 import argparse
 import json
 from pathlib import Path
+import re
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_chroma import Chroma
 from langchain_openai import OpenAIEmbeddings
 
-from app.config import chroma_path, extractive_store_path, settings
+from app.config import chroma_path, extractive_store_path, page_image_path, settings
+
+try:
+    import fitz  # type: ignore
+except Exception:  # pragma: no cover
+    fitz = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -42,6 +48,33 @@ def enrich_metadata(documents, source_name: str):
     return documents
 
 
+def _source_to_key(source_name: str) -> str:
+    base = Path(source_name).stem.lower()
+    key = re.sub(r"[^a-z0-9]+", "-", base).strip("-")
+    return key or "document"
+
+
+def render_page_images(pdf_path: Path) -> int:
+    # Render each PDF page to a PNG used for answer-linked visual references.
+    if fitz is None:
+        print("Skipped page image generation (PyMuPDF not installed).")
+        return 0
+
+    output_root = page_image_path()
+    source_dir = output_root / _source_to_key(pdf_path.name)
+    source_dir.mkdir(parents=True, exist_ok=True)
+
+    generated = 0
+    with fitz.open(str(pdf_path)) as pdf_doc:
+        for page_index in range(len(pdf_doc)):
+            page = pdf_doc[page_index]
+            pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+            image_path = source_dir / f"page_{page_index + 1:04d}.png"
+            pix.save(str(image_path))
+            generated += 1
+    return generated
+
+
 def main() -> None:
     # Step 1: Parse CLI args and validate file path.
     args = parse_args()
@@ -53,6 +86,7 @@ def main() -> None:
     # Step 2: Load and annotate source documents.
     raw_docs = load_pdf(pdf_path)
     raw_docs = enrich_metadata(raw_docs, pdf_path.name)
+    generated_images = render_page_images(pdf_path)
 
     # Step 3: Split long text into retrieval-friendly chunks.
     splitter = RecursiveCharacterTextSplitter(
@@ -80,6 +114,7 @@ def main() -> None:
         }
         store_path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
         print(f"Ingested {len(docs)} chunks from {pdf_path.name} into {store_path}")
+        print(f"Generated {generated_images} page images for {pdf_path.name}")
         return
 
     # Step 4B: LLM mode stores embeddings in Chroma for semantic retrieval.
@@ -100,6 +135,7 @@ def main() -> None:
     )
 
     print(f"Ingested {len(docs)} chunks from {pdf_path.name} into {persist_dir}")
+    print(f"Generated {generated_images} page images for {pdf_path.name}")
 
 
 if __name__ == "__main__":

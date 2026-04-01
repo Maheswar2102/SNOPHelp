@@ -1,11 +1,15 @@
 from collections import deque
+from pathlib import Path
+import re
 from threading import Lock
+from typing import Literal
+from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
-from app.config import settings
+from app.config import page_image_path, settings
 from app.rag import (
     RagAuthenticationError,
     RagConfigurationError,
@@ -21,6 +25,36 @@ app = FastAPI(title="PDF Help Agent API", version="1.0.0")
 # In-memory per-session conversation history used for follow-up question resolution.
 _session_histories: dict[str, deque[tuple[str, str]]] = {}
 _session_lock = Lock()
+
+
+def _source_to_key(source_name: str) -> str:
+  base = Path(source_name).stem.lower()
+  key = re.sub(r"[^a-z0-9]+", "-", base).strip("-")
+  return key or "document"
+
+
+def _page_image_file(source: str, page: int) -> Path:
+  return page_image_path() / _source_to_key(source) / f"page_{page:04d}.png"
+
+
+def _build_image_references(citations: list["CitationModel"], limit: int = 3) -> list["ImageReferenceModel"]:
+  references: list[ImageReferenceModel] = []
+  for citation in citations:
+    if citation.page is None:
+      continue
+    if len(references) >= limit:
+      break
+    image_file = _page_image_file(citation.source, citation.page)
+    if not image_file.exists():
+      continue
+    references.append(
+      ImageReferenceModel(
+        source=citation.source,
+        page=citation.page,
+        image_url=f"/media/page-image?source={quote(citation.source)}&page={citation.page}",
+      )
+    )
+  return references
 
 
 CHAT_HTML = """<!doctype html>
@@ -384,6 +418,65 @@ body{
 .cite-pill:hover{border-color:var(--accent);color:var(--accent);background:var(--user-bg)}
 .cite-pill svg{width:11px;height:11px;flex-shrink:0;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
 
+.image-gallery{
+  margin-top:.7rem;
+  padding-top:.65rem;
+  border-top:1px dashed var(--line);
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
+  gap:.55rem;
+}
+.image-card{
+  border:1px solid var(--line);
+  border-radius:10px;
+  overflow:hidden;
+  background:var(--surface);
+}
+.image-card img{
+  width:100%;
+  height:95px;
+  object-fit:cover;
+  display:block;
+  background:var(--surface-2);
+}
+.image-caption{
+  font-size:.7rem;
+  color:var(--muted);
+  padding:.35rem .45rem;
+  border-top:1px solid var(--line);
+}
+
+.answer-layout{display:grid;gap:.55rem}
+.answer-section{display:grid;gap:.28rem}
+.answer-title{
+  font-size:.7rem;
+  text-transform:uppercase;
+  letter-spacing:.08em;
+  color:var(--muted);
+  font-weight:700;
+}
+.answer-text{font-size:.9rem;line-height:1.6}
+.step-list{margin:0;padding-left:1.1rem}
+.step-list li{margin:.2rem 0;font-size:.88rem}
+.followup-actions{
+  margin-top:.65rem;
+  padding-top:.6rem;
+  border-top:1px dashed var(--line);
+  display:flex;
+  flex-wrap:wrap;
+  gap:.4rem;
+}
+.followup-chip{
+  border:1px solid var(--line);
+  background:var(--surface-2);
+  color:var(--ink-2);
+  border-radius:999px;
+  font-size:.72rem;
+  padding:.22rem .62rem;
+  cursor:pointer;
+}
+.followup-chip:hover{border-color:var(--accent);color:var(--accent)}
+
 /* ─── Thinking dots ─────────────────────────────────────────────────── */
 .thinking-row{display:flex;gap:.75rem;animation:fade-up .3s ease both}
 .thinking-bubble{
@@ -420,6 +513,24 @@ body{
 .textarea-wrap{
   flex:1;position:relative;
 }
+.mode-toggle{
+  max-width:860px;
+  margin:.55rem auto 0;
+  display:flex;
+  gap:.4rem;
+}
+.mode-btn{
+  border:1px solid var(--line);
+  background:var(--surface-2);
+  color:var(--ink-2);
+  border-radius:999px;
+  padding:.28rem .75rem;
+  font-size:.72rem;
+  cursor:pointer;
+  transition:all .15s ease;
+}
+.mode-btn:hover{border-color:var(--accent);color:var(--ink)}
+.mode-btn.active{background:var(--accent);border-color:var(--accent);color:#fff}
 textarea{
   width:100%;
   resize:none;
@@ -604,7 +715,11 @@ textarea:focus{
           <svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
         </button>
       </form>
-      <div class="composer-hint">Press <kbd>Enter</kbd> to send · <kbd>Shift + Enter</kbd> for new line</div>
+      <div class="mode-toggle" id="modeToggle">
+        <button class="mode-btn active" type="button" data-style="quick">Quick</button>
+        <button class="mode-btn" type="button" data-style="detailed">Detailed</button>
+      </div>
+      <div class="composer-hint">Press <kbd>Enter</kbd> to send · <kbd>Shift + Enter</kbd> for new line · Ask "in detail" for a deeper explanation</div>
     </div>
 
   </div><!-- /main -->
@@ -630,8 +745,10 @@ const sidebarToggle = document.getElementById("sidebarToggle");
 const sidebarStatus = document.getElementById("sidebarStatus");
 const statusDot = document.getElementById("statusDot");
 const welcomeCard = document.getElementById("welcomeCard");
+const modeToggle = document.getElementById("modeToggle");
 
 let isSubmitting = false;
+let responseStyle = "quick";
 let sessionId = localStorage.getItem(SESSION_KEY);
 if (!sessionId) {
   sessionId = (window.crypto && crypto.randomUUID)
@@ -699,7 +816,45 @@ function timeNow() {
   return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-function addMessage(role, text, citations) {
+function setResponseStyle(style) {
+  responseStyle = style === "detailed" ? "detailed" : "quick";
+  if (!modeToggle) {
+    return;
+  }
+  modeToggle.querySelectorAll(".mode-btn").forEach((btn) => {
+    const isActive = btn.getAttribute("data-style") === responseStyle;
+    btn.classList.toggle("active", isActive);
+  });
+}
+
+function buildAnswerSections(text) {
+  const cleaned = String(text || "").trim();
+  const lines = cleaned.split(/\\n+/).map((line) => line.trim()).filter(Boolean);
+  const bulletRegex = /^([-*]|\\d+\\.)\\s+(.*)$/;
+
+  const steps = [];
+  lines.forEach((line) => {
+    const match = line.match(bulletRegex);
+    if (match && match[2]) {
+      steps.push(match[2].trim());
+    }
+  });
+
+  let summary = "";
+  if (steps.length >= 2) {
+    summary = lines.find((line) => !bulletRegex.test(line)) || steps[0];
+  } else {
+    const sentences = cleaned.split(/(?<=[.!?])\\s+/).map((s) => s.trim()).filter(Boolean);
+    summary = sentences.slice(0, 2).join(" ") || cleaned;
+  }
+
+  return {
+    summary: summary.trim(),
+    steps: steps.slice(0, 5),
+  };
+}
+
+function addMessage(role, text, citations, images) {
   if (welcomeCard) {
     welcomeCard.style.display = "none";
   }
@@ -720,7 +875,46 @@ function addMessage(role, text, citations) {
 
   const bubble = document.createElement("div");
   bubble.className = "bubble" + (String(text).startsWith("Error:") ? " error" : "");
-  bubble.textContent = text;
+
+  if (role === "bot" && !String(text).startsWith("Error:")) {
+    const sections = buildAnswerSections(text);
+    const layout = document.createElement("div");
+    layout.className = "answer-layout";
+
+    const summarySection = document.createElement("div");
+    summarySection.className = "answer-section";
+    const summaryTitle = document.createElement("div");
+    summaryTitle.className = "answer-title";
+    summaryTitle.textContent = "Summary";
+    const summaryText = document.createElement("div");
+    summaryText.className = "answer-text";
+    summaryText.textContent = sections.summary;
+    summarySection.appendChild(summaryTitle);
+    summarySection.appendChild(summaryText);
+    layout.appendChild(summarySection);
+
+    if (sections.steps.length > 1) {
+      const stepsSection = document.createElement("div");
+      stepsSection.className = "answer-section";
+      const stepsTitle = document.createElement("div");
+      stepsTitle.className = "answer-title";
+      stepsTitle.textContent = "Key Steps";
+      const list = document.createElement("ul");
+      list.className = "step-list";
+      sections.steps.forEach((step) => {
+        const item = document.createElement("li");
+        item.textContent = step;
+        list.appendChild(item);
+      });
+      stepsSection.appendChild(stepsTitle);
+      stepsSection.appendChild(list);
+      layout.appendChild(stepsSection);
+    }
+
+    bubble.appendChild(layout);
+  } else {
+    bubble.textContent = text;
+  }
 
   if (role === "bot" && Array.isArray(citations) && citations.length > 0) {
     const citeWrap = document.createElement("div");
@@ -738,6 +932,58 @@ function addMessage(role, text, citations) {
       citeWrap.appendChild(pill);
     });
     bubble.appendChild(citeWrap);
+  }
+
+  if (role === "bot" && Array.isArray(images) && images.length > 0) {
+    const gallery = document.createElement("div");
+    gallery.className = "image-gallery";
+    images.forEach((imgRef) => {
+      if (!imgRef || !imgRef.image_url) {
+        return;
+      }
+      const card = document.createElement("a");
+      card.className = "image-card";
+      card.href = imgRef.image_url;
+      card.target = "_blank";
+      card.rel = "noopener noreferrer";
+
+      const img = document.createElement("img");
+      img.loading = "lazy";
+      img.src = imgRef.image_url;
+      img.alt = "Referenced page image";
+
+      const caption = document.createElement("div");
+      caption.className = "image-caption";
+      const src = imgRef.source ? imgRef.source : "source";
+      const pg = imgRef.page ? "p." + imgRef.page : "page";
+      caption.textContent = src + " " + pg;
+
+      card.appendChild(img);
+      card.appendChild(caption);
+      gallery.appendChild(card);
+    });
+    bubble.appendChild(gallery);
+  }
+
+  if (role === "bot" && !String(text).startsWith("Error:")) {
+    const actions = document.createElement("div");
+    actions.className = "followup-actions";
+
+    const actionButtons = [
+      { label: "Explain Simply", question: "Can you explain this in simple terms?", style: "quick" },
+      { label: "Show Steps", question: "Can you provide step-by-step instructions for this?", style: "detailed" },
+      { label: "More Detail", question: "Can you explain this in detail?", style: "detailed" },
+    ];
+
+    actionButtons.forEach((action) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "followup-chip";
+      btn.textContent = action.label;
+      btn.addEventListener("click", () => submitQuestion(action.question, action.style));
+      actions.appendChild(btn);
+    });
+    bubble.appendChild(actions);
   }
 
   body.appendChild(meta);
@@ -764,11 +1010,11 @@ function addThinking() {
   return row;
 }
 
-async function askQuestion(question) {
+async function askQuestion(question, style) {
   const response = await fetch("/ask", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, session_id: sessionId }),
+    body: JSON.stringify({ question, session_id: sessionId, response_style: style }),
   });
 
   if (!response.ok) {
@@ -789,11 +1035,12 @@ async function askQuestion(question) {
   return response.json();
 }
 
-async function submitQuestion(questionText) {
+async function submitQuestion(questionText, styleOverride) {
   if (isSubmitting) {
     return;
   }
   const question = (questionText != null ? questionText : input.value).trim();
+  const styleToUse = styleOverride || responseStyle;
   if (!question) {
     return;
   }
@@ -802,17 +1049,22 @@ async function submitQuestion(questionText) {
   setBusy(true);
   input.value = "";
   autoResize();
-  addMessage("user", question, []);
+  addMessage("user", question, [], []);
   const thinking = addThinking();
 
   try {
-    const data = await askQuestion(question);
+    const data = await askQuestion(question, styleToUse);
     thinking.remove();
-    addMessage("bot", data.answer || "Not found in document.", data.citations || []);
+    addMessage(
+      "bot",
+      data.answer || "That appears to be outside my documentation scope.",
+      data.citations || [],
+      data.image_references || []
+    );
   } catch (err) {
     thinking.remove();
     const msg = err && err.message ? err.message : "Request failed";
-    addMessage("bot", "Error: " + msg, []);
+    addMessage("bot", "Error: " + msg, [], []);
     showToast(msg, "error");
   } finally {
     setBusy(false);
@@ -850,6 +1102,16 @@ if (form) {
     event.preventDefault();
     submitQuestion();
   });
+}
+
+if (modeToggle) {
+  modeToggle.querySelectorAll(".mode-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const style = btn.getAttribute("data-style") || "quick";
+      setResponseStyle(style);
+    });
+  });
+  setResponseStyle("quick");
 }
 
 document.querySelectorAll(".suggestion[data-q], .chip[data-q]").forEach((btn) => {
@@ -891,6 +1153,8 @@ class AskRequest(BaseModel):
     question: str = Field(min_length=2, max_length=2000)
     # Optional chat session id used to track recent turns for follow-up questions.
     session_id: str | None = Field(default=None, min_length=3, max_length=200)
+    # Optional answer style selected in UI.
+    response_style: Literal["quick", "detailed"] | None = None
 
 
 class CitationModel(BaseModel):
@@ -899,10 +1163,18 @@ class CitationModel(BaseModel):
     page: int | None = None
 
 
+class ImageReferenceModel(BaseModel):
+    # Page-level visual references related to the grounded citation pages.
+    source: str
+    page: int
+    image_url: str
+
+
 class AskResponse(BaseModel):
     # Standard response envelope for chat/API consumers.
     answer: str
     citations: list[CitationModel]
+    image_references: list[ImageReferenceModel] = Field(default_factory=list)
 
 
 def _get_session_history(session_id: str | None) -> list[tuple[str, str]]:
@@ -942,15 +1214,15 @@ def root() -> dict:
 
 @app.get("/chat")
 def chat() -> str:
-  # Returns the in-browser chat UI page without caching stale inline JS/CSS.
-  return HTMLResponse(
-    content=CHAT_HTML,
-    headers={
-      "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-      "Pragma": "no-cache",
-      "Expires": "0",
-    },
-  )
+    # Returns the in-browser chat UI page without caching stale inline JS/CSS.
+    return HTMLResponse(
+        content=CHAT_HTML,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 @app.get("/health")
@@ -959,17 +1231,32 @@ def health() -> dict:
     return {"status": "ok"}
 
 
+@app.get("/media/page-image")
+def page_image(source: str = Query(..., min_length=1), page: int = Query(..., ge=1, le=10000)):
+    image_file = _page_image_file(source, page)
+    if not image_file.exists():
+        raise HTTPException(status_code=404, detail="Image not found")
+    return FileResponse(path=str(image_file), media_type="image/png")
+
+
 @app.post("/ask", response_model=AskResponse)
 def ask(payload: AskRequest) -> AskResponse:
     try:
         # Build service per request so configuration changes are picked up safely.
         service = RagService()
         history = _get_session_history(payload.session_id)
-        result = service.ask(payload.question, history=history)
+        result = service.ask(
+            payload.question,
+            history=history,
+            response_style=payload.response_style,
+        )
         _append_session_turn(payload.session_id, payload.question, result.answer)
         return AskResponse(
             answer=result.answer,
             citations=[CitationModel(source=c.source, page=c.page) for c in result.citations],
+            image_references=_build_image_references(
+                [CitationModel(source=c.source, page=c.page) for c in result.citations]
+            ),
         )
     except ValueError as exc:
         # Settings/validation errors surfaced as user-fixable 400 responses.
